@@ -19,6 +19,11 @@ MainWindow::MainWindow(QWidget *parent)
     //变量初始化
     m_serial = new QSerialPort(this);
     m_pollTimer = new QTimer(this);
+    m_respTimer = new QTimer(this);
+
+    //设置定时器
+    m_pollTimer->setInterval(10000);
+    m_respTimer->setSingleShot(true); //单次触发
 
     // 点表：4 个保持寄存器（地址 0~3）
     const struct { const char *name;
@@ -61,6 +66,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->btnSend,&QPushButton::pressed,this,&MainWindow::sendData);
     //超时
     connect(m_pollTimer,&QTimer::timeout,this,&MainWindow::pollRegisters);
+    //回复定时器触发
+    connect(m_respTimer,&QTimer::timeout,this,&MainWindow::onResponseTimeout);
+
 
 }
 
@@ -68,6 +76,8 @@ MainWindow::~MainWindow()
 {
     delete ui;
 }
+
+//更新按钮的槽函数
 
 void MainWindow::refreshPorts(){
     ui->cmbPort->clear();
@@ -83,12 +93,19 @@ void MainWindow::refreshPorts(){
 
 }
 
+//这个函数就是开串口的那个按钮的槽函数
+
 void MainWindow::toggleSerial()
 {
     // 已经打开 → 这次点击就是关闭
     if(m_serial->isOpen()){
         m_serial->close();
         m_pollTimer->stop();
+
+        m_respTimer->stop();
+        m_rxBuffer.clear();
+        m_retryCount = 0;
+
         ui->btnOpen->setText(QStringLiteral("打开串口"));
         ui->lbstate->setText(QStringLiteral("未连接"));
         ui->cmbBaud->setEnabled(true);
@@ -122,24 +139,75 @@ void MainWindow::toggleSerial()
 
     ui->btnOpen->setText(QStringLiteral("关闭串口"));
     ui->lbstate->setText(QStringLiteral("已连接"));
+    m_pollTimer->start();
     ui->cmbBaud->setEnabled(false);
     ui->cmbPort->setEnabled(false);
 
 }
 
+//读的槽函数
+
 void MainWindow::onSerialReadyRead()
 {
-    const auto data = m_serial->readAll();
-    if(data.isEmpty()){
-        return ;
+    const QByteArray data = m_serial->readAll();
+    if (data.isEmpty())
+        return;
+
+    const QString hex = QString::fromLatin1(data.toHex(' ')).toUpper();
+    ui->txtlog->appendPlainText(QStringLiteral("RX %1 %2")
+                                    .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")), hex));
+
+    m_rxBuffer.append(data);
+
+    // 循环：从缓冲里尽量切出完整帧
+    while (m_rxBuffer.size() >= 2) {
+        // 帧头不是本从站地址 → 丢 1 字节重新同步
+        if (static_cast<quint8>(m_rxBuffer[0]) != 1) {
+            m_rxBuffer.remove(0, 1);
+            continue;
+        }
+        const quint8 func = static_cast<quint8>(m_rxBuffer[1]);
+        int expected = 0;
+        if (func == 0x03) {
+            if (m_rxBuffer.size() < 3)
+                break;                                      // 连字节数都还没收到
+            expected = 3 + static_cast<quint8>(m_rxBuffer[2]) + 2;   // 地址+功能+字节数+数据+CRC2
+        } else if (func == 0x83) {
+            expected = 1 + 1 + 1 + 2;                       // 地址+0x83+异常码+CRC2 = 5
+        } else {
+            m_rxBuffer.remove(0, 1);                        // 不认识的功能码，重同步
+            continue;
+        }
+        if (m_rxBuffer.size() < expected)
+            break;                                          // 半帧，等下一批
+
+        //这里切包 前面在 数据处理
+        const QByteArray frame = m_rxBuffer.left(expected);
+        m_rxBuffer.remove(0, expected);
+
+        const ModbusRtu::ReadHoldingResult res =
+            ModbusRtu::parseReadHoldingResponse(frame, 1, 4);
+
+        // 收到完整一帧（不管正常还是异常）：停止超时计时，重试次数清零
+        m_respTimer->stop();
+        m_retryCount = 0;
+
+        if (!res.ok) {
+            ui->txtlog->appendPlainText(QStringLiteral("解析失败：%1").arg(res.error));
+            continue;
+        }
+
+        //解析完 添加数据
+        for (int i = 0; i < res.values.size() && i < ui->tablePoints->rowCount(); ++i) {
+            if (QTableWidgetItem *it = ui->tablePoints->item(i, 2))
+                it->setText(QString::number(res.values[i]));
+        }
+        ui->lbstate->setText(QStringLiteral("已连接"));
     }
-
-    const auto hex = QString::fromLatin1(data.toHex(' ').toUpper());
-    ui->txtlog->appendPlainText(QStringLiteral("RX %1 %2").
-                                arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),hex));
-
-
 }
+
+
+//发送的槽函数
 
 void MainWindow::sendData()
 {
@@ -171,14 +239,44 @@ void MainWindow::sendData()
 
 }
 
+//添加日志的槽函数
+
 void MainWindow::pollRegisters()
 {
     if(!m_serial->isOpen()){
         return ;
     }
-    const auto req = ModbusRtu::buildReadHoldingRequest(1,0,4);
-    m_serial->write(req);
+    m_retryCount = 0;
+    sendReadRequest();
+}
+
+void MainWindow::sendReadRequest()
+{
+    m_lastReq = ModbusRtu::buildReadHoldingRequest(1, 0, 4);
+    m_serial->write(m_lastReq);
     ui->txtlog->appendPlainText(QStringLiteral("TX %1 %2")
                                     .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
-                                         QString::fromLatin1(req.toHex(' ')).toUpper()));
+                                         QString::fromLatin1(m_lastReq.toHex(' ')).toUpper()));
+    m_respTimer->start(200);       // 200ms 内等不到完整应答算超时
+}
+
+void MainWindow::onResponseTimeout()
+{
+    if (m_retryCount < 2) {
+        ++m_retryCount;
+        ui->txtlog->appendPlainText(QStringLiteral("响应超时，第 %1 次重发").arg(m_retryCount));
+        m_rxBuffer.clear();                    // 丢掉可能收到的半截脏数据
+        m_serial->write(m_lastReq);
+        ui->txtlog->appendPlainText(QStringLiteral("TX %1 %2")
+                                        .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
+                                             QString::fromLatin1(m_lastReq.toHex(' ')).toUpper()));
+        m_respTimer->start(200);
+        return;
+    }
+    // 重试用完仍无应答
+    m_respTimer->stop();
+    m_retryCount = 0;
+    m_rxBuffer.clear();
+    ui->txtlog->appendPlainText(QStringLiteral("从站无响应（已重试 2 次）"));
+    ui->lbstate->setText(QStringLiteral("从站无响应"));
 }

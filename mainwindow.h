@@ -25,9 +25,17 @@ private:
     void onSerialReadyRead();
     void sendData();
     void pollRegisters();
+    void sendReadRequest();
+    void onResponseTimeout();
 
     Ui::MainWindow *ui;
     QSerialPort *m_serial = nullptr;
     QTimer *m_pollTimer = nullptr;
+
+    QTimer *m_respTimer = nullptr;
+    int m_retryCount = 0;      // 本轮已重发次数
+    QByteArray m_lastReq;      // 最近一次发的请求帧（重发用）
+
+    QByteArray m_rxBuffer;
 };
 #endif // MAINWINDOW_H
