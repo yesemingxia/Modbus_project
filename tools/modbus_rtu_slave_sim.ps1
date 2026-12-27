@@ -1,9 +1,4 @@
-# Modbus RTU 从站模拟器（COM2）
-# 用法（PowerShell）:
-#   powershell -ExecutionPolicy Bypass -File D:\find_work\demo\scada-repro\tools\modbus_rtu_slave_sim.ps1
-#   powershell -ExecutionPolicy Bypass -File ... -Mode exception     # 回异常应答 01 83 02 C0 F1
-#   Ctrl+C 停止（停掉后就等于“从站离线”，可用来测主站的超时重发）
-param(
+﻿param(
     [string]$Port = "COM2",
     [int]$Baud = 115200,
     [ValidateSet("normal", "exception")]
@@ -13,15 +8,35 @@ param(
 $sp = New-Object System.IO.Ports.SerialPort($Port, $Baud, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
 $sp.Open()
 
-# 主站读 4 个保持寄存器的请求帧
-$req = [byte[]](0x01, 0x03, 0x00, 0x00, 0x00, 0x04, 0x44, 0x09)
-# 正常应答：温度 250、压力 1000、状态 1、报警码 0
-$respNormal = [byte[]](0x01, 0x03, 0x08, 0x00, 0xFA, 0x03, 0xE8, 0x00, 0x01, 0x00, 0x00, 0xFE, 0x3C)
-# 异常应答：0x83 功能码 + 异常码 02 非法数据地址
-$respException = [byte[]](0x01, 0x83, 0x02, 0xC0, 0xF1)
+$regs = [uint16[]](250, 1000, 1, 0)
+
+function Get-Crc16([byte[]]$data) {
+    $crc = 0xFFFF
+    foreach ($b in $data) {
+        $crc = $crc -bxor $b
+        for ($i = 0; $i -lt 8; $i++) {
+            if ($crc -band 1) { $crc = ($crc -shr 1) -bxor 0xA001 } else { $crc = $crc -shr 1 }
+        }
+    }
+    return [uint16]$crc
+}
+
+function Send-Frame([byte[]]$pdu) {
+    $crc = Get-Crc16 $pdu
+    $frame = New-Object byte[] ($pdu.Length + 2)
+    [Array]::Copy($pdu, 0, $frame, 0, $pdu.Length)
+    $frame[$pdu.Length]     = [byte]($crc -band 0xFF)
+    $frame[$pdu.Length + 1] = [byte]($crc -shr 8)
+    $sp.Write($frame, 0, $frame.Length)
+}
+
+function Send-Exception([byte]$func, [byte]$code) {
+    Send-Frame ([byte[]](0x01, (0x80 -bor $func), $code))
+}
 
 $buf = New-Object System.Collections.Generic.List[byte]
-Write-Host "Modbus RTU 从站模拟器已启动：$Port @ $Baud, 模式=$Mode（Ctrl+C 停止）"
+Write-Host ("Modbus RTU slave sim started: {0} @ {1}, mode={2} (Ctrl+C to stop)" -f $Port, $Baud, $Mode)
+Write-Host ("Holding registers: {0}" -f ($regs -join ' / '))
 
 try {
     while ($true) {
@@ -31,21 +46,48 @@ try {
             $read = $sp.Read($tmp, 0, $n)
             for ($i = 0; $i -lt $read; $i++) { $buf.Add($tmp[$i]) }
             while ($buf.Count -ge 8) {
-                $match = $true
-                for ($i = 0; $i -lt 8; $i++) {
-                    if ($buf[$i] -ne $req[$i]) { $match = $false; break }
+                $req = $buf.GetRange(0, 8).ToArray()
+                $crcCalc = [int](Get-Crc16 -data ($req[0..5]))
+                $crcRecv = ([int]$req[6]) -bor ([int]$req[7] -shl 8)
+                if ($crcCalc -ne $crcRecv) { $buf.RemoveAt(0); continue }
+                $slave = $req[0]; $func = $req[1]
+                $addr = ([int]$req[2] -shl 8) -bor [int]$req[3]
+                $val  = ([int]$req[4] -shl 8) -bor [int]$req[5]
+                if ($slave -ne 0x01) { $buf.RemoveAt(0); continue }
+                $buf.RemoveRange(0, 8)
+
+                if ($Mode -eq "exception") {
+                    Send-Exception $func 0x02
+                    Write-Host ("{0} func 0x{1:X2} -> exception 02" -f (Get-Date -Format 'HH:mm:ss'), $func)
+                    continue
                 }
-                if ($match) {
-                    if ($Mode -eq "exception") {
-                        $sp.Write($respException, 0, $respException.Length)
-                        Write-Host ("{0} 收到请求 -> 异常应答" -f (Get-Date -Format 'HH:mm:ss'))
-                    } else {
-                        $sp.Write($respNormal, 0, $respNormal.Length)
-                        Write-Host ("{0} 收到请求 -> 正常应答" -f (Get-Date -Format 'HH:mm:ss'))
+
+                if ($func -eq 0x03) {
+                    if ($addr -ne 0 -or $val -ne 4) {
+                        Send-Exception $func 0x02
+                        Write-Host ("{0} 0x03 addr={1} count={2} -> exception 02" -f (Get-Date -Format 'HH:mm:ss'), $addr, $val)
+                        continue
                     }
-                    $buf.RemoveRange(0, 8)
+                    $pdu = New-Object System.Collections.Generic.List[byte]
+                    $pdu.Add(0x01); $pdu.Add(0x03); $pdu.Add(0x08)
+                    for ($k = 0; $k -lt 4; $k++) {
+                        $pdu.Add([byte](($regs[$k] -shr 8) -band 0xFF))
+                        $pdu.Add([byte]($regs[$k] -band 0xFF))
+                    }
+                    Send-Frame ($pdu.ToArray())
+                    Write-Host ("{0} 0x03 read 4 -> normal reply: {1}" -f (Get-Date -Format 'HH:mm:ss'), ($regs -join ' / '))
+                } elseif ($func -eq 0x06) {
+                    if ($addr -lt 0 -or $addr -gt 3) {
+                        Send-Exception $func 0x02
+                        Write-Host ("{0} 0x06 addr={1} out of range -> exception 02" -f (Get-Date -Format 'HH:mm:ss'), $addr)
+                        continue
+                    }
+                    $regs[$addr] = [uint16]$val
+                    $sp.Write($req, 0, $req.Length)
+                    Write-Host ("{0} 0x06 write: reg[{1}] <- {2} -> echo (now: {3})" -f (Get-Date -Format 'HH:mm:ss'), $addr, $val, ($regs -join ' / '))
                 } else {
-                    $buf.RemoveAt(0)
+                    Send-Exception $func 0x01
+                    Write-Host ("{0} func 0x{1:X2} not supported -> exception 01" -f (Get-Date -Format 'HH:mm:ss'), $func)
                 }
             }
         }
@@ -53,5 +95,5 @@ try {
     }
 } finally {
     $sp.Close()
-    Write-Host "从站模拟器已停止"
+    Write-Host "slave sim stopped"
 }

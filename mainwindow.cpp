@@ -26,21 +26,15 @@ MainWindow::MainWindow(QWidget *parent)
     m_respTimer->setSingleShot(true); //单次触发
 
     // 点表：4 个保持寄存器（地址 0~3）
-    const struct { const char *name;
-        const char *unit;
-    } pts[4] = {
-        {"温度", "℃"},
-        {"压力", "MPa"},
-        {"状态", ""},
-        {"报警码", ""}
-    };
+    m_points = defaultPointTable();
 
-    ui->tablePoints->setRowCount(4);
-    for (int i = 0; i < 4; ++i) {
+    ui->tablePoints->setRowCount(m_points.size());
+    for (int i = 0; i < m_points.size(); ++i) {
+        const auto& p = m_points.at(i);
         ui->tablePoints->setItem(i, 0, new QTableWidgetItem(QString::number(i)));
-        ui->tablePoints->setItem(i, 1, new QTableWidgetItem(QString::fromUtf8(pts[i].name)));
+        ui->tablePoints->setItem(i, 1, new QTableWidgetItem(p.name));
         ui->tablePoints->setItem(i, 2, new QTableWidgetItem(QStringLiteral("--")));
-        ui->tablePoints->setItem(i, 3, new QTableWidgetItem(QString::fromUtf8(pts[i].unit)));
+        ui->tablePoints->setItem(i, 3, new QTableWidgetItem(p.unit));
     }
 
 
@@ -54,6 +48,11 @@ MainWindow::MainWindow(QWidget *parent)
         ui->cmbBaud->addItem(QString::number(b),b);
     }
     ui->cmbBaud->setCurrentText(QStringLiteral("115200"));
+
+    // 写寄存器下拉框：显示“地址 名称”，userData 存协议地址
+    for(const auto& p:m_points){
+        ui->cmbWritePoint->addItem(QStringLiteral("%1 %2").arg(p.addr).arg(p.name),p.addr);
+    }
 
     //扫本机 串口 刷新按钮可以 重复刷新
     refreshPorts();
@@ -69,6 +68,8 @@ MainWindow::MainWindow(QWidget *parent)
     //回复定时器触发
     connect(m_respTimer,&QTimer::timeout,this,&MainWindow::onResponseTimeout);
 
+    //写寄存器发送信息
+    connect(ui->btnWrite, &QPushButton::clicked, this, &MainWindow::onWriteClicked);
 
 }
 
@@ -174,7 +175,12 @@ void MainWindow::onSerialReadyRead()
             expected = 3 + static_cast<quint8>(m_rxBuffer[2]) + 2;   // 地址+功能+字节数+数据+CRC2
         } else if (func == 0x83) {
             expected = 1 + 1 + 1 + 2;                       // 地址+0x83+异常码+CRC2 = 5
-        } else {
+        }else if(func == 0x06){
+            expected = 8;                                   // 地址+0x06+寄存器地址2B+写入值2B+CRC2
+        }else if (func == 0x86){
+            expected = 5;                                   // 地址+0x86+异常码+CRC2
+        }
+        else {
             m_rxBuffer.remove(0, 1);                        // 不认识的功能码，重同步
             continue;
         }
@@ -184,6 +190,33 @@ void MainWindow::onSerialReadyRead()
         //这里切包 前面在 数据处理
         const QByteArray frame = m_rxBuffer.left(expected);
         m_rxBuffer.remove(0, expected);
+
+        // 写寄存器应答：0x06 正常回显 / 0x86 异常应答
+        if(func == 0x06 || func == 0x86){
+            m_respTimer->stop();
+            m_retryCount=0;
+
+            const QString rxHex = QString::fromLatin1(frame.toHex(' ')).toUpper();
+            if (func == 0x86) {
+                static const char *names[] = {"", "非法功能", "非法数据地址", "非法数据值", "从站设备故障"};
+                const quint8 code = static_cast<quint8>(frame[2]);
+                const QString name = (code >= 1 && code <= 4) ? QString::fromUtf8(names[code])
+                                                              : QStringLiteral("未知异常");
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器失败：从站异常应答：%1（异常码 %2）")
+                                                .arg(name).arg(code));
+            } else if (frame == m_lastReq) {
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器成功（回显校验通过）：%1").arg(rxHex));
+            } else {
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器失败：回显与请求不一致：%1").arg(rxHex));
+            }
+            ui->lbstate->setText(QStringLiteral("已连接"));
+
+            m_pollTimer->start();   // 写事务结束，恢复轮询
+            pollRegisters();        // 立刻读一次，让表格马上看到新值
+            continue;
+
+        }
+
 
         const ModbusRtu::ReadHoldingResult res =
             ModbusRtu::parseReadHoldingResponse(frame, 1, 4);
@@ -199,8 +232,10 @@ void MainWindow::onSerialReadyRead()
 
         //解析完 添加数据
         for (int i = 0; i < res.values.size() && i < ui->tablePoints->rowCount(); ++i) {
+            const PointDef &p = m_points.at(i);
+            const double eng = res.values.at(i) * p.scale;
             if (QTableWidgetItem *it = ui->tablePoints->item(i, 2))
-                it->setText(QString::number(res.values[i]));
+                it->setText(QString::number(eng, 'f', p.decimals));
         }
         ui->lbstate->setText(QStringLiteral("已连接"));
     }
@@ -237,6 +272,36 @@ void MainWindow::sendData()
 
     ui->edtSend->clear();
 
+}
+
+//写单个保持寄存器(0x06)
+void MainWindow::onWriteClicked()
+{
+    if(!m_serial->isOpen()){
+        QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请先打开串口"));
+        return ;
+    }
+
+    const quint16 addr = static_cast<quint16>(ui->cmbWritePoint->currentData().toUInt());
+    const quint16 value = static_cast<quint16>(ui->spinWriteValue->value());
+
+    // 写事务期间暂停轮询，避免下一个 10 秒的读请求把 m_lastReq 顶掉
+    m_pollTimer->stop();
+    m_respTimer->stop();
+    m_rxBuffer.clear();
+    m_retryCount = 0;
+
+    m_lastReq = ModbusRtu::buildWriteSingleRequest(1,addr,value);
+    if (m_serial->write(m_lastReq) == -1) {
+        QMessageBox::warning(this, QStringLiteral("发送失败"), m_serial->errorString());
+        m_pollTimer->start();
+        return;
+    }
+
+    ui->txtlog->appendPlainText(QStringLiteral("TX %1 %2")
+                                    .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
+                                         QString::fromLatin1(m_lastReq.toHex(' ')).toUpper()));
+    m_respTimer->start(200);
 }
 
 //添加日志的槽函数
@@ -279,4 +344,5 @@ void MainWindow::onResponseTimeout()
     m_rxBuffer.clear();
     ui->txtlog->appendPlainText(QStringLiteral("从站无响应（已重试 2 次）"));
     ui->lbstate->setText(QStringLiteral("从站无响应"));
+    m_pollTimer->start();// 写事务超时也要恢复轮询，否则以后不再刷新
 }

@@ -91,4 +91,21 @@ namespace ModbusRtu{
         return r;
     }
 
+    QByteArray buildWriteSingleRequest(quint8 slave, quint16 addr, quint16 value)
+    {
+        QByteArray f;
+        f.reserve(8);
+        f.append(static_cast<char>(slave));            // 从站地址
+        f.append(static_cast<char>(0x06));             // 功能码
+        f.append(static_cast<char>(addr >> 8));        // 寄存器地址 高字节
+        f.append(static_cast<char>(addr & 0xFF));      // 寄存器地址 低字节
+        f.append(static_cast<char>(value >> 8));       // 写入值 高字节
+        f.append(static_cast<char>(value & 0xFF));     // 写入值 低字节
+        const quint16 crc = crc16(f);
+        f.append(static_cast<char>(crc & 0xFF));       // CRC 低字节在前
+        f.append(static_cast<char>(crc >> 8));
+        return f;
+
+    }
+
 }

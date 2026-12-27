@@ -14,6 +14,7 @@ qt_add_executable(scada-repro
     mainwindow.ui
     resource.qrc
     modbus/modbusrtu.h modbus/modbusrtu.cpp
+    model/pointdef.h model/pointdef.cpp
 )
 
 target_link_libraries(scada-repro

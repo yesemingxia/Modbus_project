@@ -23,6 +23,10 @@ struct ReadHoldingResult {
 
 ReadHoldingResult parseReadHoldingResponse(const QByteArray &frame, quint8 slave, quint16 count);
 
+// 组“写单个保持寄存器”请求帧（功能码 0x06）：地址(2B) + 写入值(2B) + CRC
+QByteArray buildWriteSingleRequest(quint8 slave, quint16 addr, quint16 value);
+
+
 }
 
 #endif // MODBUSRTU_H

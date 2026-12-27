@@ -4,7 +4,7 @@
 #include <QMainWindow>
 #include <QSerialPort>
 #include <QTimer>
-
+#include "model/pointdef.h"
 QT_BEGIN_NAMESPACE
 namespace Ui {
 class MainWindow;
@@ -24,18 +24,22 @@ private:
     void toggleSerial();
     void onSerialReadyRead();
     void sendData();
+    void onWriteClicked();
     void pollRegisters();
     void sendReadRequest();
     void onResponseTimeout();
 
     Ui::MainWindow *ui;
+    //定时器
     QSerialPort *m_serial = nullptr;
     QTimer *m_pollTimer = nullptr;
 
     QTimer *m_respTimer = nullptr;
     int m_retryCount = 0;      // 本轮已重发次数
     QByteArray m_lastReq;      // 最近一次发的请求帧（重发用）
-
+    //缓存buffer
     QByteArray m_rxBuffer;
+
+    QVector<PointDef> m_points;
 };
 #endif // MAINWINDOW_H
