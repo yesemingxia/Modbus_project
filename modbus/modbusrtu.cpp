@@ -1,4 +1,5 @@
 #include "modbusrtu.h"
+#include "byteorder.h"
 
 namespace ModbusRtu{
     quint16 crc16(const QByteArray &data){
@@ -18,13 +19,10 @@ namespace ModbusRtu{
         f.reserve(8);
         f.append(static_cast<char>(slave));
         f.append(static_cast<char>(0x03));
-        f.append(static_cast<char>(startAddr >> 8));
-        f.append(static_cast<char>(startAddr & 0xFF));
-        f.append(static_cast<char>(count >> 8));
-        f.append(static_cast<char>(count & 0xFF));
+        ByteOrder::appendBig16(f, startAddr);   // 起始地址 大端
+        ByteOrder::appendBig16(f, count);       // 数量 大端
         const quint16 crc = crc16(f);
-        f.append(static_cast<char>(crc & 0xFF));   // CRC 低字节在前
-        f.append(static_cast<char>(crc >> 8));
+        ByteOrder::appendLittle16(f, crc);      // CRC 低字节在前
         return f;
     }
 
@@ -40,8 +38,7 @@ namespace ModbusRtu{
         // 1) 先校验 CRC（最后两字节，低字节在前）
         const quint16 calc = crc16(frame.left(frame.size() - 2));
 
-        const quint16 recv = quint16(quint8(frame[frame.size() - 2]))
-                             | (quint16(quint8(frame[frame.size() - 1])) << 8);
+        const quint16 recv = ByteOrder::readLittle16(frame, frame.size() - 2);
 
         if(calc != recv){
             r.error = QStringLiteral("CRC校验失败");
@@ -83,8 +80,7 @@ namespace ModbusRtu{
         // 4) 每 2 字节大端拼一个寄存器值
         r.values.reserve(count);
         for (int i = 0; i < count; ++i) {
-            const quint16 v = (quint16(quint8(frame[3 + 2 * i])) << 8)
-            | quint8(frame[4 + 2 * i]);
+            const quint16 v = ByteOrder::readBig16(frame, 3 + 2 * i);
             r.values.append(v);
         }
         r.ok = true;
@@ -97,13 +93,10 @@ namespace ModbusRtu{
         f.reserve(8);
         f.append(static_cast<char>(slave));            // 从站地址
         f.append(static_cast<char>(0x06));             // 功能码
-        f.append(static_cast<char>(addr >> 8));        // 寄存器地址 高字节
-        f.append(static_cast<char>(addr & 0xFF));      // 寄存器地址 低字节
-        f.append(static_cast<char>(value >> 8));       // 写入值 高字节
-        f.append(static_cast<char>(value & 0xFF));     // 写入值 低字节
+        ByteOrder::appendBig16(f, addr);               // 寄存器地址 大端
+        ByteOrder::appendBig16(f, value);              // 写入值 大端
         const quint16 crc = crc16(f);
-        f.append(static_cast<char>(crc & 0xFF));       // CRC 低字节在前
-        f.append(static_cast<char>(crc >> 8));
+        ByteOrder::appendLittle16(f, crc);             // CRC 低字节在前
         return f;
 
     }

@@ -5,6 +5,9 @@
 #include <QSerialPort>
 #include <QTimer>
 #include "model/pointdef.h"
+#include <QTcpSocket>
+
+
 QT_BEGIN_NAMESPACE
 namespace Ui {
 class MainWindow;
@@ -28,6 +31,12 @@ private:
     void pollRegisters();
     void sendReadRequest();
     void onResponseTimeout();
+    void onTcpConnectClicked();
+    void onTcpConnected();
+    void onTcpDisconnected();
+    void onTcpError(QAbstractSocket::SocketError socketError);
+
+
 
     Ui::MainWindow *ui;
     //定时器
@@ -41,5 +50,11 @@ private:
     QByteArray m_rxBuffer;
 
     QVector<PointDef> m_points;
+
+    //Tcp User
+    QTcpSocket *m_tcp = nullptr;
+    quint16 m_tcpTransId = 0;
+
+
 };
 #endif // MAINWINDOW_H

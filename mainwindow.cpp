@@ -20,7 +20,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_serial = new QSerialPort(this);
     m_pollTimer = new QTimer(this);
     m_respTimer = new QTimer(this);
-
+    m_tcp = new QTcpSocket(this);
     //设置定时器
     m_pollTimer->setInterval(10000);
     m_respTimer->setSingleShot(true); //单次触发
@@ -70,6 +70,13 @@ MainWindow::MainWindow(QWidget *parent)
 
     //写寄存器发送信息
     connect(ui->btnWrite, &QPushButton::clicked, this, &MainWindow::onWriteClicked);
+
+    // TCP 连接：连接按钮 + socket 状态信号
+    connect(ui->btnTcpConnect, &QPushButton::clicked, this, &MainWindow::onTcpConnectClicked);
+    connect(m_tcp, &QTcpSocket::connected, this, &MainWindow::onTcpConnected);
+    connect(m_tcp, &QTcpSocket::disconnected, this, &MainWindow::onTcpDisconnected);
+    connect(m_tcp, &QAbstractSocket::errorOccurred, this, &MainWindow::onTcpError);
+
 
 }
 
@@ -345,4 +352,88 @@ void MainWindow::onResponseTimeout()
     ui->txtlog->appendPlainText(QStringLiteral("从站无响应（已重试 2 次）"));
     ui->lbstate->setText(QStringLiteral("从站无响应"));
     m_pollTimer->start();// 写事务超时也要恢复轮询，否则以后不再刷新
+}
+
+
+//TCP 连接按钮：未连接→发起连接；已连接→断开
+void MainWindow::onTcpConnectClicked()
+{
+    const auto state = m_tcp->state();
+
+    //按钮开关
+    if (state == QAbstractSocket::UnconnectedState) {
+        const QString ip = ui->edtTcpIp->text().trimmed();
+        const quint16 port = static_cast<quint16>(ui->spinTcpPort->value());
+        if (ip.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请输入 IP 地址"));
+            return;
+        }
+        if (m_serial->isOpen()) {
+            QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请先关闭串口再连接 TCP"));
+            return;
+        }
+        ui->lbTcpState->setText(QStringLiteral("连接中..."));
+        ui->btnTcpConnect->setText(QStringLiteral("取消"));    // 连接中可点：取消
+        ui->edtTcpIp->setEnabled(false);
+        ui->spinTcpPort->setEnabled(false);
+        ui->btnOpen->setEnabled(false);                        // 连接期间也别让开串口
+        m_tcp->connectToHost(ip, port);
+    } else if (state == QAbstractSocket::HostLookupState ||
+               state == QAbstractSocket::ConnectingState) {
+        m_tcp->abort();                                        // 立刻取消，不等系统超时
+        ui->lbTcpState->setText(QStringLiteral("未连接"));
+        ui->btnTcpConnect->setText(QStringLiteral("连接"));
+        ui->edtTcpIp->setEnabled(true);
+        ui->spinTcpPort->setEnabled(true);
+        ui->btnOpen->setEnabled(true);
+        ui->txtlog->appendPlainText(QStringLiteral("TCP 连接已取消"));
+    } else if (state == QAbstractSocket::ConnectedState) {
+        m_tcp->disconnectFromHost();                           // 正常断开 → disconnected 槽复位界面
+    }
+}
+
+void MainWindow::onTcpConnected()
+{
+    // ui->btnTcpConnect->setEnabled(false);
+    ui->btnTcpConnect->setText(QStringLiteral("断开"));
+    ui->edtTcpIp->setEnabled(false);
+    ui->spinTcpPort->setEnabled(false);
+    ui->btnOpen->setEnabled(false);// 串口 / TCP 二选一
+    ui->lbTcpState->setText(QStringLiteral("已连接"));
+    ui->txtlog->appendPlainText(QStringLiteral("TCP 已连接：%1:%2")
+                                    .arg(ui->edtTcpIp->text(), QString::number(ui->spinTcpPort->value())));
+    m_tcpTransId = 0;
+    m_rxBuffer.clear();
+    m_retryCount = 0;
+
+}
+
+void MainWindow::onTcpDisconnected()
+{
+    m_pollTimer->stop();
+    m_respTimer->stop();
+    m_rxBuffer.clear();
+    m_retryCount = 0;
+    ui->btnTcpConnect->setEnabled(true);
+    ui->btnTcpConnect->setText(QStringLiteral("连接"));
+    ui->edtTcpIp->setEnabled(true);
+    ui->spinTcpPort->setEnabled(true);
+    ui->btnOpen->setEnabled(true);
+    ui->lbTcpState->setText(QStringLiteral("未连接"));
+    ui->txtlog->appendPlainText(QStringLiteral("TCP 已断开"));
+}
+
+void MainWindow::onTcpError(QAbstractSocket::SocketError socketError)
+{
+    Q_UNUSED(socketError);
+    ui->txtlog->appendPlainText(QStringLiteral("TCP 错误：%1").arg(m_tcp->errorString()));
+    // 连接被拒绝 / 找不到主机时不会触发 connected/disconnected，要在这里把界面恢复
+    if (m_tcp->state() == QAbstractSocket::UnconnectedState) {
+        ui->btnTcpConnect->setEnabled(true);
+        ui->btnTcpConnect->setText(QStringLiteral("连接"));
+        ui->edtTcpIp->setEnabled(true);
+        ui->spinTcpPort->setEnabled(true);
+        ui->btnOpen->setEnabled(true);
+        ui->lbTcpState->setText(QStringLiteral("未连接"));
+    }
 }
