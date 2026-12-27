@@ -35,7 +35,7 @@ private:
     void onTcpConnected();
     void onTcpDisconnected();
     void onTcpError(QAbstractSocket::SocketError socketError);
-
+    void onTcpReadyRead();
 
 
     Ui::MainWindow *ui;

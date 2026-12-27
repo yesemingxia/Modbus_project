@@ -8,6 +8,9 @@
 #include <QTime>
 #include <QTimer>
 #include"modbus/modbusrtu.h"
+#include "modbus/modbustcp.h"
+#include "modbus/byteorder.h"
+
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -77,6 +80,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_tcp, &QTcpSocket::disconnected, this, &MainWindow::onTcpDisconnected);
     connect(m_tcp, &QAbstractSocket::errorOccurred, this, &MainWindow::onTcpError);
 
+    // TCP 收到数据
+    connect(m_tcp, &QTcpSocket::readyRead, this, &MainWindow::onTcpReadyRead);
 
 }
 
@@ -315,7 +320,8 @@ void MainWindow::onWriteClicked()
 
 void MainWindow::pollRegisters()
 {
-    if(!m_serial->isOpen()){
+    const bool tcpOk = (m_tcp->state() == QAbstractSocket::ConnectedState);
+    if(!m_serial->isOpen() &&!tcpOk){
         return ;
     }
     m_retryCount = 0;
@@ -324,8 +330,13 @@ void MainWindow::pollRegisters()
 
 void MainWindow::sendReadRequest()
 {
-    m_lastReq = ModbusRtu::buildReadHoldingRequest(1, 0, 4);
-    m_serial->write(m_lastReq);
+    if(m_tcp->state() == QAbstractSocket::ConnectedState){
+        m_lastReq = ModbusTcp::buildReadHoldingRequest(++m_tcpTransId,1,0,4);
+        m_tcp->write(m_lastReq);
+    }else{
+        m_lastReq = ModbusRtu::buildReadHoldingRequest(1, 0, 4);
+        m_serial->write(m_lastReq);
+    }
     ui->txtlog->appendPlainText(QStringLiteral("TX %1 %2")
                                     .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
                                          QString::fromLatin1(m_lastReq.toHex(' ')).toUpper()));
@@ -338,7 +349,10 @@ void MainWindow::onResponseTimeout()
         ++m_retryCount;
         ui->txtlog->appendPlainText(QStringLiteral("响应超时，第 %1 次重发").arg(m_retryCount));
         m_rxBuffer.clear();                    // 丢掉可能收到的半截脏数据
-        m_serial->write(m_lastReq);
+        if (m_tcp->state() == QAbstractSocket::ConnectedState)
+            m_tcp->write(m_lastReq);
+        else
+            m_serial->write(m_lastReq);
         ui->txtlog->appendPlainText(QStringLiteral("TX %1 %2")
                                         .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
                                              QString::fromLatin1(m_lastReq.toHex(' ')).toUpper()));
@@ -350,7 +364,10 @@ void MainWindow::onResponseTimeout()
     m_retryCount = 0;
     m_rxBuffer.clear();
     ui->txtlog->appendPlainText(QStringLiteral("从站无响应（已重试 2 次）"));
-    ui->lbstate->setText(QStringLiteral("从站无响应"));
+    if (m_tcp->state() == QAbstractSocket::ConnectedState)
+        ui->lbTcpState->setText(QStringLiteral("从站无响应"));
+    else
+        ui->lbstate->setText(QStringLiteral("从站无响应"));
     m_pollTimer->start();// 写事务超时也要恢复轮询，否则以后不再刷新
 }
 
@@ -405,6 +422,9 @@ void MainWindow::onTcpConnected()
     m_tcpTransId = 0;
     m_rxBuffer.clear();
     m_retryCount = 0;
+    m_pollTimer->start();
+    pollRegisters();        // 连上立刻读一次
+
 
 }
 
@@ -435,5 +455,88 @@ void MainWindow::onTcpError(QAbstractSocket::SocketError socketError)
         ui->spinTcpPort->setEnabled(true);
         ui->btnOpen->setEnabled(true);
         ui->lbTcpState->setText(QStringLiteral("未连接"));
+    }
+}
+
+void MainWindow::onTcpReadyRead()
+{
+    const auto data = m_serial->readAll();
+    if (data.isEmpty())
+        return ;
+
+    ui->txtlog->appendPlainText(QStringLiteral("RX %1 %2")
+                                    .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")),
+                                         QString::fromLatin1(data.toHex(' ')).toUpper()));
+
+    //加到缓冲区
+    m_rxBuffer.append(data);
+
+    //粘包处理
+    while(m_rxBuffer.size() >= 6){
+
+        const auto length = ByteOrder::readBig16(m_rxBuffer,4);
+
+        if(length < 2){
+            //不符合帧 丢一帧
+            m_rxBuffer.remove(0,1);
+            continue;
+        }
+
+        const auto total = 6 + length;
+        if(m_rxBuffer.size() < total)
+            break;          //半包 等下一次
+
+        const auto frame = m_rxBuffer.left(total);
+        m_rxBuffer.remove(0,total);
+
+        const auto func = static_cast<quint8>(frame[7]);
+
+        // 写单个寄存器的应答：0x06 正常（12 字节原样回显）/ 0x86 异常（9 字节）
+        if(func == 0x06 || func == 0x86){
+            //必备节目 就是 暂停计数 完事 能发消息
+            m_respTimer->stop();
+            m_retryCount = 0;
+
+            const QString rxHex = QString::fromLatin1(frame.toHex(' ')).toUpper();
+
+            if(func == 0x86){
+                static const char *names[] = {"", "非法功能", "非法数据地址", "非法数据值", "从站设备故障"};
+                const quint8 code = (frame.size() >= 9) ? static_cast<quint8>(frame[8]) : 0;
+                const QString name = (code >= 1 && code <= 4) ? QString::fromUtf8(names[code])
+                                                              : QStringLiteral("未知异常");
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器失败：从站异常应答：%1（异常码 %2）")
+                                                .arg(name).arg(code));
+            }else if(frame == m_lastReq){
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器成功（回显校验通过）：%1").arg(rxHex));
+            }else{
+                ui->txtlog->appendPlainText(QStringLiteral("写寄存器失败：回显与请求不一致：%1").arg(rxHex));
+            }
+            ui->lbTcpState->setText(QStringLiteral("已连接"));
+
+            m_pollTimer->start();   // 写事务结束，恢复轮询
+            pollRegisters();        // 立刻读一次，让表格马上看到新值
+            continue;
+        }
+        // 读应答 0x03 / 异常 0x83：事务号取本次请求 m_lastReq 的前两字节
+        const auto reqTransId = (m_lastReq.size() >=2 )?ByteOrder::readBig16(m_lastReq,0):0;
+
+        const auto res = ModbusTcp::parseReadHoldingResponse(frame,reqTransId,1,4);
+
+        m_respTimer->stop();
+        m_retryCount = 0;
+
+        if (!res.ok) {
+            ui->txtlog->appendPlainText(QStringLiteral("解析失败：%1").arg(res.error));
+            continue;
+        }
+
+        for (int i = 0; i < res.values.size() && i < ui->tablePoints->rowCount(); ++i) {
+            const PointDef &p = m_points.at(i);
+            const double eng = res.values.at(i) * p.scale;
+            if (QTableWidgetItem *it = ui->tablePoints->item(i, 2))
+                it->setText(QString::number(eng, 'f', p.decimals));
+        }
+        ui->lbTcpState->setText(QStringLiteral("已连接"));
+
     }
 }
