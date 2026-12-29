@@ -460,7 +460,7 @@ void MainWindow::onTcpError(QAbstractSocket::SocketError socketError)
 
 void MainWindow::onTcpReadyRead()
 {
-    const auto data = m_serial->readAll();
+    const auto data = m_tcp->readAll();
     if (data.isEmpty())
         return ;
 
